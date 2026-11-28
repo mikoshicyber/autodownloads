@@ -2,7 +2,7 @@
 
 `autodownload.py` — загрузчик и обновлятор файлов по JSON-плагинам для Linux и Windows. Скрипт находит актуальные ссылки на установщики и другие артефакты, скачивает файлы через `aria2c`, возобновляет прерванные загрузки и удаляет старые завершённые версии по правилам плагинов.
 
-Документация составлена для версии скрипта **`2026.11.28.3`**.
+Документация составлена для версии скрипта **`2026.11.28.5`**.
 
 ## Возможности
 
@@ -20,7 +20,7 @@
 - Linux и Windows: для блокировки загрузок используется атомарное создание файлов `.lock`. При включённом файловом логировании для сериализации записи используется `fcntl.flock` на Linux и именованный мьютекс на Windows.
 - Python **3.9+**.
 - Python-пакеты `requests`, `beautifulsoup4`, `lxml`, `natsort`.
-- Утилиты `aria2c` и `curl`, доступные через `PATH`.
+- Утилита `aria2c`, доступная через `PATH`.
 - Права на чтение каталога плагинов и запись в каталог загрузок и, при включённом файловом логировании, в каталог журналов.
 
 ### Подготовка к работе (Debian/Ubuntu)
@@ -31,7 +31,7 @@
 
 ```bash
 apt-get update
-apt-get install -y python3 python3-requests python3-bs4 python3-lxml python3-natsort aria2 curl
+apt-get install -y python3 python3-requests python3-bs4 python3-lxml python3-natsort aria2
 mkdir -p /mnt/hdd1/shares/autodownloads
 chmod +x /scripts/autodownload.py
 cd /scripts
@@ -42,7 +42,7 @@ cd /scripts
 
 ```bash
 apt-get update
-apt-get install -y python3 python3-venv python3-pip aria2 curl
+apt-get install -y python3 python3-venv python3-pip aria2
 cd /scripts
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
@@ -57,7 +57,6 @@ mkdir -p /mnt/hdd1/shares/autodownloads
 ```bash
 python3 -c 'import requests, bs4, lxml, natsort'
 command -v aria2c
-command -v curl
 ```
 
 Для варианта с `venv` замените `python3` в первой команде проверки на `.venv/bin/python`.
@@ -100,7 +99,7 @@ command -v curl
 
 ## Запуск
 
-Все команды ниже предполагают Linux, текущий каталог `/scripts` и исполняемый файл (`chmod +x autodownload.py`). Вместо `./autodownload.py` можно использовать `python3 autodownload.py`. На Windows установите зависимости командой `python -m pip install -r requirements.txt`, обеспечьте доступность `aria2c` и `curl` через `PATH`, задайте `$env:AUTODOWNLOAD_DIR = 'D:\Downloads'` в PowerShell и используйте `python autodownload.py --run`. На Linux каталог можно переопределить командой `AUTODOWNLOAD_DIR=/path/to/downloads ./autodownload.py --run`.
+Все команды ниже предполагают Linux, текущий каталог `/scripts` и исполняемый файл (`chmod +x autodownload.py`). Вместо `./autodownload.py` можно использовать `python3 autodownload.py`. На Windows установите зависимости командой `python -m pip install -r requirements.txt`, обеспечьте доступность `aria2c` через `PATH`, задайте `$env:AUTODOWNLOAD_DIR = 'D:\Downloads'` в PowerShell и используйте `python autodownload.py --run`. На Linux каталог можно переопределить командой `AUTODOWNLOAD_DIR=/path/to/downloads ./autodownload.py --run`.
 
 | Команда | Назначение |
 | --- | --- |
@@ -211,7 +210,7 @@ install -m 0644 /scripts/autodownload.bash /etc/bash_completion.d/autodownload
 
 | `type` | Источник | Как работает |
 | --- | --- | --- |
-| `0` | Прямая ссылка | Передаёт URL на загрузку; если имя нельзя определить, предварительно разрешает HTTP-редирект через `curl` |
+| `0` | Прямая ссылка | Передаёт URL на загрузку; если имя нельзя определить, предварительно разрешает HTTP-редирект через `requests` |
 | `1` | HTML, GitHub Releases, SourceForge | Находит ссылки, отбирает их по `rules`; для GitHub использует Releases API |
 | `2` | JSON API или манифест | Извлекает URL по полю `path` |
 | `3` | Вложенные HTML-каталоги | Переходит в подкаталоги по `search_regex`, а файлы отбирает по `rules` |
@@ -230,9 +229,9 @@ install -m 0644 /scripts/autodownload.bash /etc/bash_completion.d/autodownload
 | `out` | Принудительное локальное имя файла; пустая строка — имя из URL или конечного редиректа |
 | `proxy` | Прокси конкретного плагина: URL-строка либо объект `all`, `http`, `https`, `ftp`, `no_proxy` |
 | `aria2` | Объект индивидуальных параметров `aria2c` |
-| `request_connect_timeout` | Тайм-аут соединения при запросах метаданных, секунды (по умолчанию `10`) |
-| `request_read_timeout` | Тайм-аут чтения HTML/JSON, секунды (по умолчанию `45`) |
-| `request_retries` | Количество повторов запроса метаданных (по умолчанию `2`) |
+| `request_connect_timeout` | Тайм-аут соединения при запросах метаданных и разрешении редиректов, секунды (по умолчанию `10`) |
+| `request_read_timeout` | Тайм-аут чтения HTTP, секунды (по умолчанию `45`) |
+| `request_retries` | Количество повторов HTTP-запроса (по умолчанию `2`) |
 | `request_retry_wait` | Базовая задержка между повторами, секунды (по умолчанию `2`) |
 | `sourceforge_mirror` | Выбор зеркала SourceForge через `use_mirror` |
 | `sourceforge_platform` | Служебное указание платформы; само по себе **не ограничивает** `latest/download` |
@@ -263,6 +262,7 @@ install -m 0644 /scripts/autodownload.bash /etc/bash_completion.d/autodownload
 #### Особенности источников
 
 - `resolve_redirect`: необязательное логическое поле (по умолчанию `false`). Принудительно разрешает редирект перед скачиванием; если исходный URL содержит корректное имя файла, конечное имя должно совпасть. Для запроса применяется настроенный `aria2.user_agent`, иначе стандартный браузерный User-Agent. Прямые ссылки, HTML, JSON, рекурсивный обход, GitHub и SourceForge используют общий конвейер подготовки загрузки. URL без определяемого имени файла и ссылки загрузки SourceForge разрешаются автоматически. Ссылка SourceForge latest разрешается только один раз. Контрольные суммы GitHub получаются до разрешения редиректа. Редиректы на Metalink отклоняются; для обычных файлов дополнительные запросы редиректа без необходимости не выполняются. Настроенный `aria2.user_agent` (или `user-agent`) применяется также к запросам метаданных и загрузкам aria2; значения по умолчанию зависят от источника.
+- Поиск ссылок и разрешение редиректов используют общие параметры тайм-аутов и повторов `request_*`. На каждом переходе учитываются заданные прокси и исключения `no_proxy` (хост/домен, IP, CIDR или `*`), независимо от переменных окружения прокси. Для разрешения редиректов используется потоковый GET с `Range: bytes=0-0` без чтения тела ответа, даже если сервер игнорирует Range. Проверка TLS включена. Для переходов и повторов действует бюджет 45 секунд; это не строгий предел общего времени (DNS и чтение сокета могут его превышать). Содержимое файлов скачивает только aria2c.
 - Миграция: специальная обработка подписанных EXE Inkscape больше не включается автоматически; используйте правила, принимающие реальные имена подписанных и неподписанных файлов (например, замените `-x64\\.exe$` на `-x64(?:\\.signed)?\\.exe$` в JSON-правиле). Для LibreOffice добавьте `"resolve_redirect": true` и явно задайте `aria2.user_agent` и `aria2.no_want_digest_header`. Поддержка протоколов GitHub и SourceForge остаётся встроенной.
 
 Для LibreOffice добавьте следующие поля в существующий плагин (сохраните остальные настройки `aria2`):
@@ -304,7 +304,7 @@ install -m 0644 /scripts/autodownload.bash /etc/bash_completion.d/autodownload
 }
 ```
 
-Поскольку в исходном URL нет имени установщика, скрипт предварительно определяет конечный URL посредством `curl`, а сам файл скачивает через `aria2c`.
+Поскольку в исходном URL нет имени установщика, скрипт предварительно определяет конечный URL посредством `requests`, а сам файл скачивает через `aria2c`.
 
 #### Тип 1: GitHub Releases
 
