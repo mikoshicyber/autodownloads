@@ -29,7 +29,7 @@ if os.name != "nt":
     import fcntl
 
 DEBUG = False
-SCRIPT_VERSION = "2026.11.28.5"
+SCRIPT_VERSION = "2026.11.29.2"
 DEFAULT_DOWNLOAD_DIRECTORY = "/mnt/hdd1/shares/autodownloads/"
 workdir = os.path.abspath(os.path.expanduser(os.environ.get("AUTODOWNLOAD_DIR") or DEFAULT_DOWNLOAD_DIRECTORY))
 STAGING_DIRECTORY = os.path.join(workdir, ".autodownload-stage")
@@ -964,7 +964,7 @@ def item_aria2_options(item):
         options["out"] = item["out"]
     if item.get("github_sha256"):
         options["checksum"] = f"sha-256={item['github_sha256']}"
-    if item.get("download_dir") == STAGING_DIRECTORY:
+    if item.get("download_dir") == STAGING_DIRECTORY or item.get("_conditional_update"):
         options["auto-save-interval"] = aria2_option(custom, ("auto_save_interval", "auto-save-interval"), 10)
 
     if is_sourceforge:
@@ -995,6 +995,17 @@ def item_aria2_options(item):
     ):
         if src in custom and custom[src] is not None:
             options[dst] = custom[src]
+
+    if item.get("_conditional_update"):
+        options.update({
+            "conditional-get": "true",
+            "remote-time": "true",
+            "allow-overwrite": "true",
+            "auto-file-renaming": "false",
+            "continue": "false",
+        })
+    elif item.get("download_dir") == STAGING_DIRECTORY or item.get("github_sha256"):
+        options["conditional-get"] = "false"
 
     proxy = item.get("proxy") or {}
     if proxy.get("all"):
@@ -1059,6 +1070,8 @@ def valid_download_content(path):
 
 
 def quarantine_invalid_download(path):
+    if os.path.islink(STAGING_DIRECTORY):
+        raise ValueError(f"Staging directory must not be a symlink: {STAGING_DIRECTORY}")
     quarantine_directory = os.path.join(STAGING_DIRECTORY, ".invalid")
     if os.path.islink(quarantine_directory):
         raise ValueError(f"Invalid quarantine directory: {quarantine_directory}")
@@ -1136,6 +1149,17 @@ def plan_downloads(items, staging_directory, failures=None):
                 if DEBUG:
                     eprint("Download directly (versioned)", destination)
                 planned.append(item)
+                continue
+            conditional = aria2_option(item.get("aria2") or {}, ("conditional-get", "conditional_get"), True)
+            staged_path = os.path.join(staging_directory, filename)
+            staged_partial = (not os.path.exists(destination + ".aria2")
+                              and os.path.isfile(staged_path) and os.path.isfile(staged_path + ".aria2"))
+            if (not versioned and not checksum and urlsplit(item["url"]).scheme in ("http", "https")
+                    and aria2_value(conditional).strip().lower() == "true" and not staged_partial
+                    and not filename.lower().endswith((".meta4", ".metalink", ".torrent"))):
+                planned.append(dict(item, _conditional_update=True))
+                if DEBUG:
+                    eprint("Conditional HTTP update", destination)
                 continue
             if checksum and completed and versioned:
                 print(f"WARN: Existing GitHub file SHA-256 mismatch; replacing after verified download: {destination}", file=sys.stderr)
@@ -1225,37 +1249,60 @@ def normalize_release_filename(filename):
 
 
 def parse_release_filename(filename, rules=()):
+    original = os.path.basename(filename).lower()
     name = normalize_release_filename(filename)
-    stem = os.path.splitext(name)[0]
-    architecture = re.compile(r"(?:x86[-_]?64|amd64|aarch64|arm64|x64|x86|win(?:7|8|10|11|32|64)|windows(?:10|11)|w(?:32|64)|[36]2bit|64bit|ia32|i386|i686)", re.IGNORECASE)
-    protected = [match.span() for match in architecture.finditer(stem)]
-    dotted = [match for match in re.finditer(r"(?<!\d)\d+(?:\.\d+)+(?!\d)", stem)
-              if not any(match.start() < right and match.end() > left for left, right in protected)]
-    if len(dotted) > 1:
+    patterns = [rule if isinstance(rule, re.Pattern) else re.compile(str(rule), re.IGNORECASE) for rule in rules if rule]
+    matched = [(pattern, match) for pattern in patterns if (match := pattern.search(original))]
+    if not matched:
         return name, None, None
-    if dotted:
-        token = dotted[0]
+    explicit = [match for pattern, match in matched if "version" in pattern.groupindex]
+    if explicit:
+        spans = set()
+        for match in explicit:
+            value = match.group("version")
+            if not value or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", value):
+                return name, None, None
+            spans.add(match.span("version"))
+        if len(spans) != 1:
+            return name, None, None
+        start, end = spans.pop()
+        if not name.startswith(original[:end]):
+            name = original
     else:
-        patterns = [rule if isinstance(rule, re.Pattern) else re.compile(str(rule), re.IGNORECASE) for rule in rules if rule]
-        original = os.path.basename(filename).lower()
-        matched = [pattern for pattern in patterns if pattern.match(original)]
+        stem = os.path.splitext(name)[0]
+        architecture = re.compile(r"(?:x86[-_]?64|amd64|aarch64|arm64|x64|x86|win(?:7|8|10|11|32|64)|windows(?:10|11)|w(?:32|64)|[36]2bit|64bit|ia32|i386|i686)", re.IGNORECASE)
+        protected = [match.span() for match in architecture.finditer(stem)]
         candidates = []
-        for match in re.finditer(r"\d+", stem):
-            start, end = match.span()
-            if len(match.group()) < 4 or any(start < right and end > left for left, right in protected):
+        for token in re.finditer(r"[0-9]+(?:\.[0-9]+)*", stem):
+            start, end = token.span()
+            if any(start < right and end > left for left, right in protected):
                 continue
-            separated = (start == 0 or not stem[start - 1].isalnum()) and (end == len(stem) or not stem[end].isalnum())
-            if separated:
-                candidates.append(match)
-                continue
-            if any(pattern.match(original[:index] + str((int(original[index]) + 1) % 10) + original[index + 1:])
-                   for pattern in matched for index in range(start, end)):
-                candidates.append(match)
+            variable = False
+            for pattern, match in matched:
+                if not (match.start() <= start and end <= match.end()):
+                    continue
+                for index in range(start, end):
+                    if original[index] not in "0123456789":
+                        continue
+                    for digit in "0123456789":
+                        if digit == original[index]:
+                            continue
+                        changed = original[:index] + digit + original[index + 1:]
+                        replacement = pattern.search(changed)
+                        if replacement and replacement.span() == match.span():
+                            variable = True
+                            break
+                    if variable:
+                        break
+                if variable:
+                    break
+            if variable:
+                candidates.append((start, end))
         if len(candidates) != 1:
             return name, None, None
-        token = candidates[0]
-    family = name[:token.start()] + "{version}" + name[token.end():]
-    version = tuple(int(part) for part in token.group().split("."))
+        start, end = candidates[0]
+    family = name[:start] + "{version}" + name[end:]
+    version = tuple(int(part) for part in name[start:end].split("."))
     return name, family, version
 
 
@@ -1333,7 +1380,7 @@ def download_one(item, destination, active_paths, finish_lock, output_lock):
             if os.path.islink(destination) or (os.path.lexists(destination) and not os.path.isfile(destination)):
                 raise ValueError(f"Invalid destination path: {destination}")
             source_path = download_output_path(item)
-            if (source_path == destination and completed_download_exists(destination)
+            if (not item.get("_conditional_update") and source_path == destination and completed_download_exists(destination)
                     and valid_download_content(destination)
                     and (not item.get("github_sha256") or file_sha256(destination) == item["github_sha256"])):
                 with finish_lock:
@@ -1347,8 +1394,21 @@ def download_one(item, destination, active_paths, finish_lock, output_lock):
         return False, f"{destination}: {error}"
 
 
+def download_file_state(path):
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def download_one_locked(item, destination, active_paths, finish_lock, output_lock):
     label = os.path.basename(destination) if destination else filename_from_url(item["url"]) or "download"
+    conditional = item.get("_conditional_update", False)
+    before = None
+    started = False
+    validated = False
+    was_partial = False
     try:
         source_path = download_output_path(item)
         options = item_aria2_options(item)
@@ -1365,6 +1425,13 @@ def download_one_locked(item, destination, active_paths, finish_lock, output_loc
             if os.path.isfile(source_path) and not os.path.exists(source_path + ".aria2"):
                 options["allow-overwrite"] = "true"
                 print(f"WARN: Staged file has no aria2 control file; restarting download: {source_path}", file=sys.stderr)
+        if conditional:
+            if os.path.islink(source_path + ".aria2"):
+                raise ValueError(f"Refusing to use a symlink as a control file: {source_path}.aria2")
+            before = download_file_state(source_path)
+            was_partial = os.path.exists(source_path + ".aria2")
+            if before is not None and not completed_download_exists(source_path):
+                options["conditional-get"] = "false"
         command = [
             "aria2c",
             "--no-conf=true",
@@ -1386,6 +1453,7 @@ def download_one_locked(item, destination, active_paths, finish_lock, output_loc
             bufsize=1,
             env=clean_proxy_env(os.environ),
         ) as process:
+            started = True
             for line in process.stdout:
                 with output_lock:
                     print(f"[{label}] {line}", end="", flush=True)
@@ -1400,10 +1468,24 @@ def download_one_locked(item, destination, active_paths, finish_lock, output_loc
         if source_path and item.get("github_sha256") and file_sha256(source_path) != item["github_sha256"]:
             quarantine_path = quarantine_invalid_download(source_path)
             raise RuntimeError(f"GitHub SHA-256 mismatch; moved to {quarantine_path}")
+        validated = True
         with finish_lock:
-            finalize_completed_download(item, source_path, destination, active_paths)
+            if conditional and before is not None and not was_partial and before == download_file_state(source_path):
+                active_paths.discard(destination)
+                print(f"INFO: Unchanged (conditional HTTP check): {destination}")
+            else:
+                finalize_completed_download(item, source_path, destination, active_paths)
         return True, ""
     except (OSError, RuntimeError, ValueError, TypeError, re.error) as error:
+        if conditional and started and not validated:
+            try:
+                if (os.path.isfile(source_path) and not os.path.islink(source_path)
+                        and not os.path.exists(source_path + ".aria2")
+                        and (was_partial or before != download_file_state(source_path))):
+                    quarantine_path = quarantine_invalid_download(source_path)
+                    print(f"WARN: Failed download without a control file moved to quarantine: {quarantine_path}", file=sys.stderr)
+            except (OSError, ValueError) as quarantine_error:
+                print(f"ERROR: Cannot quarantine failed download {source_path}: {quarantine_error}", file=sys.stderr)
         with output_lock:
             print(f"ERROR: Download failed for {label}: {error}", file=sys.stderr)
         return False, f"{label}: {error}"
@@ -1419,15 +1501,16 @@ def download_all(items, failures=None):
         print("ERROR: No usable download URLs remain", file=sys.stderr)
         return False
     os.makedirs(workdir, exist_ok=True)
-    if os.path.islink(STAGING_DIRECTORY):
-        raise ValueError(f"Staging directory must not be a symlink: {STAGING_DIRECTORY}")
-    os.makedirs(STAGING_DIRECTORY, exist_ok=True)
-    if os.name != "nt":
-        os.chmod(STAGING_DIRECTORY, 0o777)
     successful = True
     items, staged = plan_downloads(items, STAGING_DIRECTORY, failures)
     if not items:
         return not failures
+    if staged:
+        if os.path.islink(STAGING_DIRECTORY):
+            raise ValueError(f"Staging directory must not be a symlink: {STAGING_DIRECTORY}")
+        os.makedirs(STAGING_DIRECTORY, exist_ok=True)
+        if os.name != "nt":
+            os.chmod(STAGING_DIRECTORY, 0o777)
     staged_destinations = {id(item): destination for item, destination in staged}
     destinations = {id(item): staged_destinations.get(id(item), download_output_path(item)) for item in items}
     active_paths = {path for path in destinations.values() if path}
@@ -1490,6 +1573,7 @@ def create_plugin(filename="plugin"):
   "url": "https://github.com/owner/repo/releases/latest",
 
   // rules: list of regular expressions for filenames. The basename of each discovered URL is checked using re.match().
+  // Use (?P<version>[0-9]+(?:\\.[0-9]+)*) in a JSON rule to explicitly identify the numeric version.
   "rules": [
     ".*linux.*amd64.*\\.tar\\.gz$"
   ],
@@ -1527,7 +1611,6 @@ def create_plugin(filename="plugin"):
     "connect_timeout": 10,
     "timeout": 10,
     "max_concurrent_downloads": 4,
-    "conditional_get": false,
     "content_disposition_default_utf8": true
   }
 }
@@ -1657,7 +1740,7 @@ def create_plugin_tui():
         ("name", "Plugin name", "", "Required. Name of the JSON plugin, e.g. example."),
         ("type", "Source type", "1", "Left/Right or 0-3: direct file, website/releases, JSON API or recursive directories."),
         ("url", "Source URL", "", "Required. HTTP(S) address of the file, website, repository, directory or API."),
-        ("rules", "Filename regex", "", r"File matching and cleanup. Example: ^app-.*\.exe$ (no JSON escaping). Multiple rules: JSON array."),
+        ("rules", "Filename regex", "", r"File matching, version detection and cleanup. Example: ^app-(?P<version>[0-9.]+)\.exe$ (no JSON escaping). Multiple rules: JSON array."),
         ("tail", "Latest files", "1", "Number of latest matching files to download. 0 = all matches."),
         ("path", "JSON path", "", "Keys separated by dots, e.g. architecture.64bit.url. Digits are indices; use a JSON array for literal keys."),
         ("search_regex", "Directory regex", "", r"Required. Match subdirectories to visit, e.g. ^[0-9.]+/$ or ^(?:win|x64)/$."),
@@ -2052,7 +2135,10 @@ Format of plugins/NAME.json (// and /* ... */ comments are supported):
                 3 - recursive directory traversal using two regular expressions.
   url           File, HTML page, or JSON API URL.
   rules         Array of regular expressions for filenames (case-insensitive re.match).
-                Used for types 1 and 3 and for removing older versions.
+                Used for types 1 and 3, version detection and cleanup.
+                Optional named group (?P<version>...) identifies the numeric version.
+                Without it, only an unambiguous numeric token allowed to vary by a matching rule is used.
+                Without matching rules, the file is treated as unversioned.
   resolve_redirect  Resolve the file URL explicitly, checking its filename (default: false).
   tail          Select the last N URLs after natural sorting of normalized filenames; 0 - all.
   path          For type=2: sequence of JSON keys and/or array indices.
@@ -2088,12 +2174,13 @@ Fields of the aria2 object (hyphenated names are also supported):
   connect_timeout               Connection timeout, seconds.
   timeout                       Data transfer timeout, seconds.
   max_concurrent_downloads / j  Number of simultaneous downloads.
-  auto_save_interval            .aria2 control file save interval in the staging directory.
+  auto_save_interval            .aria2 control file save interval for staged and conditional downloads.
   min_split_size                Minimum part size.
   file_allocation               Disk space allocation method.
   lowest_speed_limit            Minimum download speed limit.
   user_agent / referer          HTTP User-Agent and Referer. User-Agent also applies to discovery and redirects.
-  conditional_get               Conditional HTTP request.
+  conditional_get               Direct conditional HTTP update for unversioned files (default: true).
+                                Set false to retain staged SHA-256 comparison.
   content_disposition_default_utf8  UTF-8 for Content-Disposition.
   no_want_digest_header         Do not request the Digest header.
   http_accept_gzip              Accept compressed HTTP responses.
@@ -2107,12 +2194,16 @@ Download logic:
   The output filename is always explicitly set for aria2c to prevent redirects
   from creating unintended files (for example, GitHub tags instead of EXE files).
   GitHub Releases pages and redirects to them are rejected as non-file URLs.
-  Unversioned files are downloaded to the persistent .autodownload-stage/ directory,
-  then compared using SHA-256 and replaced only
-  if their contents have changed. For GitHub Releases, the SHA-256 digest
+  Unversioned HTTP(S) files without a published checksum use conditional GET
+  directly in the download directory (If-Modified-Since, remote timestamps).
+  Existing .aria2 control files allow interrupted transfers to resume.
+  Direct updates can overwrite the previous copy before completion.
+  With conditional_get=false, a published checksum, unsupported protocol or
+  an existing staged partial download, staging and SHA-256 comparison are retained.
+  For GitHub Releases, the SHA-256 digest
   is requested through the API; matching local files are skipped without downloading.
   If a digest is available, downloaded file integrity is verified using SHA-256.
-  If the digest is missing or the API is unavailable, the previous logic applies.
+  If the digest is missing or the API is unavailable, normal download planning applies.
   If the original direct URL does not contain a filename,
   requests determines the final URL and filename using a streamed range request.
   Proxy exclusions are applied on each HTTP hop. Redirect resolution uses a

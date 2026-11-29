@@ -2,7 +2,7 @@
 
 `autodownload.py` is a JSON plugin-based file downloader and updater for Linux and Windows. The script discovers current links to installers and other artifacts, downloads files using `aria2c`, resumes interrupted downloads, and removes older completed versions according to plugin rules.
 
-This documentation applies to script version **`2026.11.28.5`**.
+This documentation applies to script version **`2026.11.29.2`**.
 
 ## Features
 
@@ -10,7 +10,7 @@ This documentation applies to script version **`2026.11.28.5`**.
 - Run all plugins, a single plugin, or multiple selected plugins.
 - Parallel downloads, retries, and download resumption using `aria2c` and `.aria2` control files.
 - Skip existing completed versioned files; for GitHub Releases, check SHA-256 before downloading if the API provides a `digest`.
-- For files with fixed names, download to a staging directory and replace only when the SHA-256 hash changes.
+- For unversioned HTTP(S) files without a published checksum, update in place using aria2 conditional GET and remote timestamps; staged SHA-256 comparison remains available.
 - Check MSI signatures and reject HTML pages incorrectly returned instead of files.
 - Remove outdated versions after successful downloads or manually using `--clear`.
 - Protect individual destination files with `.lock` files; optionally maintain separate logs for selected plugins.
@@ -91,11 +91,11 @@ The script uses the following default paths:
 | --- | --- |
 | Plugin configurations | `plugins/` next to the script |
 | Downloaded files | `/mnt/hdd1/shares/autodownloads/` (Linux default); `AUTODOWNLOAD_DIR` |
-| Persistent staging directory | `.autodownload-stage/` inside the download directory |
+| Persistent staging directory (when needed) | `.autodownload-stage/` inside the download directory |
 | Quarantine for invalid files | `.autodownload-stage/.invalid/` |
 | General log (optional) | `autodownload.log` next to the script |
 
-The download directory is configured using the `AUTODOWNLOAD_DIR` environment variable (an absolute or relative path). On Linux, the default is `/mnt/hdd1/shares/autodownloads/`; on Windows, the variable is required for downloads and cleanup. Relative paths are resolved against the current working directory. There is no separate CLI option. The staging directory is created inside the download directory; on Linux, its permissions are set to `0777`. Consider access by other local users to this directory.
+The download directory is configured using the `AUTODOWNLOAD_DIR` environment variable (an absolute or relative path). On Linux, the default is `/mnt/hdd1/shares/autodownloads/`; on Windows, the variable is required for downloads and cleanup. Relative paths are resolved against the current working directory. There is no separate CLI option. The staging directory is created inside the download directory only when needed for staged downloads or quarantine; on Linux, its permissions are set to `0777` when staging downloads. Consider access by other local users to this directory.
 
 ## Usage
 
@@ -141,7 +141,7 @@ AUTODOWNLOAD_LOG=1 ./autodownload.py --run ollama
 The ASCII form uses Python's `curses` module and requires an interactive terminal of at least 60 columns and 12 rows. On Linux, no additional Python package is required when `curses` is available. On Windows, install the optional `windows-curses` package with `python -m pip install windows-curses`, then run `python autodownload.py --create-tui`. No download directory is required for plugin creation.
 
 - Basic mode shows only fields relevant to the selected source. Use Tab/Enter or Up/Down to select a field; Shift+Tab moves backward. Each selected field has a short explanation below the form. Select the source type using Left/Right or digits 0–3: direct file, website/releases, JSON API, or recursive directory.
-- Enter the plugin name, source URL and filename regex. A single regex is entered directly, e.g. `^app-.*\.exe$` (no JSON escaping). For multiple rules, a JSON array of strings is also accepted. Rules are required for types 1 and 3; for types 0 and 2 they are optional and used for cleanup. `Latest files` selects the number of matching files (0 = all) for types 1 and 3.
+- Enter the plugin name, source URL and filename regex. A single regex is entered directly, e.g. `^app-.*\.exe$` (no JSON escaping). For multiple rules, a JSON array of strings is also accepted. Rules are required for types 1 and 3; for types 0 and 2 they are optional and used for version detection and cleanup. `Latest files` selects the number of matching files (0 = all) for types 1 and 3.
 - For type 2, enter a dotted JSON path such as `architecture.64bit.url`; numeric segments are array indices (e.g. `assets.0.url`). For literal numeric keys or keys containing dots, use a JSON array instead. An empty path selects the root. Type 3 also shows the required directory regex.
 - F3 toggles advanced settings: output filename, proxy (URL or JSON object), aria2 (JSON object), explicit redirect resolution and, for type 3, recursive search limits. Defaults are used unless changed; values entered in advanced mode are retained when it is hidden. Left/Right, Home/End, Backspace and Delete edit text; Ctrl+U clears a text field. The form scrolls automatically. Non-ASCII input is displayed as `?` but preserved in JSON.
 - F2 validates and saves a pretty-formatted JSON file in `plugins/NAME.json`. Existing files are never overwritten. Errors are displayed below the form. Esc or Ctrl+C cancels without saving. No editor, network request or download is started.
@@ -223,7 +223,7 @@ If `type` is not specified, it defaults to `1`.
 | --- | --- |
 | `url` | Source URL of a file, page, directory, or JSON API |
 | `type` | Source type: `0`, `1`, `2`, or `3` |
-| `rules` | Array of filename regular expressions; used for discovery with `type: 1` and `type: 3`, and for outdated version cleanup with all types |
+| `rules` | Array of filename regular expressions; used for discovery with `type: 1` and `type: 3`, and for version detection and outdated version cleanup with all types |
 | `tail` | Number of last links after natural sorting of normalized filenames (`0` means all); used for discovery with `type: 1` and `type: 3` |
 | `path` | Array of JSON keys and array indices; used only with `type: 2` |
 | `out` | Override the local filename; an empty string uses the filename from the URL or final redirect |
@@ -236,13 +236,15 @@ If `type` is not specified, it defaults to `1`.
 | `sourceforge_mirror` | Select a SourceForge mirror using `use_mirror` |
 | `sourceforge_platform` | Informational platform setting; does **not constrain** `latest/download` by itself |
 
-Regular expressions in `rules` are matched against filenames case-insensitively. Discovery uses `re.match()`, which matches from the beginning of the filename; cleanup uses `re.search()`. In JSON, backslashes must be escaped: `\\.` instead of `\.`.
+Regular expressions in `rules` are matched against filenames case-insensitively. Discovery uses `re.match()`, which matches from the beginning of the filename; version detection and cleanup use `re.search()`. In JSON, backslashes must be escaped: `\\.` instead of `\.`.
 
-With `type: 0` and `type: 2`, `rules` **does not filter downloaded URLs**; it determines which filenames are considered during subsequent cleanup. In the current implementation, `tail` also does not limit the list of URLs obtained from JSON (`type: 2`).
+With `type: 0` and `type: 2`, `rules` **does not filter downloaded URLs**; it determines which filenames are considered versioned and eligible for subsequent cleanup. In the current implementation, `tail` also does not limit the list of URLs obtained from JSON (`type: 2`).
 
 #### Automatic release filename parsing
 
-Before comparing versions, the script automatically strips a trailing build date (`YYYYMMDD`) and hexadecimal hash (7–40 characters, with at least one letter `a–f`) when preceded by a dotted version and the date is valid. Separators `_`, `-`, `.` and compound extensions are supported. Architecture, other filename components and extensions are preserved. Ambiguous suffixes, including standalone dates or hashes, are retained. Actual filenames and matching against `rules` are unchanged. The same parser is used for release sorting, download planning, and cleanup. Dotted versions and unambiguous compact numeric versions (at least four digits) are recognized; embedded compact versions require a matching rule that allows the digits to vary. Architecture tokens are not treated as versions. Names with several competing version candidates or only a short integer are treated as unversioned: they are staged and excluded from version cleanup. `tail` sorts normalized filenames naturally, using naturally sorted original URLs for ties. Directory traversal (`search_tail`) is unchanged.
+Before comparing versions, the script automatically strips a trailing build date (`YYYYMMDD`) and hexadecimal hash (7–40 characters, with at least one letter `a–f`) when preceded by a dotted version and the date is valid. Separators `_`, `-`, `.` and compound extensions are supported. Architecture, other filename components and extensions are preserved. Ambiguous suffixes, including standalone dates or hashes, are retained. Actual filenames and matching against `rules` are unchanged. The same parser is used for release sorting, download planning, and cleanup. A filename is versioned only if it matches a rule. A named regex group `(?P<version>...)` explicitly selects a numeric version (digits separated by dots, or a compact integer of any length). Matching named groups take precedence; conflicting or nonnumeric captures make the filename unversioned. Without a named group, the parser checks which numeric tokens can vary while still matching the same rule over the same filename span. Exactly one such token is required; architecture tokens are excluded from automatic detection. Literal numbers remain fixed. Rules with broad wildcards can still yield ambiguous or unintended candidates; use the named group for precise control. No matching rule, no variable token, or multiple candidates means the file is unversioned: it follows the unversioned download policy and is excluded from version cleanup. Rules are applied to the original local filename, including any `out` override. `tail` sorts normalized filenames naturally, using naturally sorted original URLs for ties. Directory traversal (`search_tail`) is unchanged.
+
+For example, `^Tesseract(?P<version>[0-9]+)\\.zip$` (JSON escaping) recognizes `Tesseract554.zip` as version `554`. `^app-2026\\.exe$` has no variable version. With no `rules`, even `app-1.2.exe` is treated as unversioned. For direct and JSON sources, add matching rules if immutable versioned downloads or version cleanup are desired.
 
 Example `plugins/farmanager.json`:
 
@@ -251,7 +253,7 @@ Example `plugins/farmanager.json`:
   "url": "https://github.com/FarGroup/FarManager/releases/latest",
   "type": 1,
   "rules": [
-    "^Far_[0-9]+(?:\\.[0-9]+){3}_x64_[0-9]{8}_[0-9a-f]{7,40}\\.msi$"
+    "^Far_(?P<version>[0-9]+(?:\\.[0-9]+){3})_x64_[0-9]{8}_[0-9a-f]{7,40}\\.msi$"
   ],
   "tail": 1
 }
@@ -410,11 +412,13 @@ Examples: `blender-5.3.0-windows-x64.msi`, `7z2600-x64.exe`, `OpenShot-v3.5.1-x8
 
 Examples: `OllamaSetup.exe`, `Keet.msix`, `Element Setup.exe`.
 
-- Downloads are written to the persistent `.autodownload-stage/` directory.
-- After a successful download, SHA-256 is compared with the file in the main directory.
-- If the hashes match, the staged copy is removed and the local file remains unchanged.
-- If the hashes differ, the staged file replaces the main copy after the download is complete.
-- If an error occurs, the previous main copy is preserved; an incomplete download with a `.aria2` control file may be resumed on the next run.
+By default, HTTP(S) downloads without a published SHA-256 checksum are updated directly in the main download directory using `--conditional-get=true`, `--remote-time=true`, `--allow-overwrite=true`, `--auto-file-renaming=false` and `--continue=false`. Aria2 sends `If-Modified-Since` based on the local modification time. A server supporting conditional requests can return HTTP 304 without transferring the file. Otherwise the file may be downloaded again. No staging directory is needed for a successful direct update. Native `.aria2` control files are still used to resume interrupted downloads; conditional GET is disabled for incomplete local files. A failed modified file without a control file is moved to quarantine when possible.
+
+**Warning:** direct updates are not atomic. A network failure, invalid response or forced termination during overwrite can destroy the previous valid copy. Timestamp-based checks also cannot guarantee that equal timestamps mean equal content. To retain the previous staged SHA-256 comparison and atomic replacement, set `"conditional_get": false` in the plugin's existing `aria2` object. `conditional-get` is an equivalent spelling. Existing plugins with an explicit `false` retain that policy; remove the setting or change it to `true` to enable direct updates.
+
+Staging is retained when conditional updates are disabled, a published checksum is available (unless the local hash already matches), the protocol or file type does not support this mode, or an old staged partial download needs to be resumed. Conditional GET is disabled in staging, where the completed download is compared by SHA-256 and replaces the main file only after successful validation. The existing copy remains protected in staged mode. Versioned files keep the existing download and cleanup logic.
+
+See [aria2 conditional GET](https://aria2.github.io/manual/en/html/aria2c.html#cmdoption-conditional-get).
 
 ### Content validation
 
@@ -450,7 +454,7 @@ Before using `--clear` for the first time, review the current `rules` in the plu
 
 - When running multiple plugins, execution continues if one plugin fails; the overall download run exits with a nonzero status if errors are recorded.
 - An empty or unresolvable discovery result is recorded as an error for the corresponding plugin.
-- Download failures should not cause a previous valid copy of a file to be removed.
+- Staged updates preserve the previous valid copy on download failure. Direct conditional updates do not provide this guarantee.
 - When troubleshooting downloads, run the relevant plugin separately with `--debug --log` and inspect its log.
 
 ```bash
@@ -461,7 +465,7 @@ Before using `--clear` for the first time, review the current `rules` in the plu
 ## Limitations
 
 - `type: 3` traversal works with ordinary HTML links but does not execute page JavaScript.
-- The availability of checksums in GitHub release assets depends on the data published by GitHub; if no `digest` is available, the previous download logic applies.
+- The availability of checksums in GitHub release assets depends on the data published by GitHub; if no `digest` is available, the normal download policy applies.
 - New version detection depends on source links, plugin rules, and sorting; third-party JSON manifests may be updated with a delay.
 - The script is not a general-purpose browser and does not bypass CAPTCHA or other interactive anti-bot protection.
 - All paths and limitations should be checked against the installed `autodownload.py` version; the built-in `--help` describes the options of the current instance.
