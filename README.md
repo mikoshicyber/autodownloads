@@ -2,7 +2,7 @@
 
 `autodownload.py` is a JSON plugin-based file downloader and updater for Linux and Windows. The script discovers current links to installers and other artifacts, downloads files using `aria2c`, resumes interrupted downloads, and removes older completed versions according to plugin rules.
 
-This documentation applies to script version **`2026.11.28.3`**.
+This documentation applies to script version **`2026.11.28.5`**.
 
 ## Features
 
@@ -20,7 +20,7 @@ This documentation applies to script version **`2026.11.28.3`**.
 - Linux and Windows: atomic creation of `.lock` files is used for download locking. Optional log serialization uses `fcntl.flock` on Linux and named mutexes on Windows.
 - Python **3.9+**.
 - Python packages: `requests`, `beautifulsoup4`, `lxml`, and `natsort`.
-- `aria2c` and `curl` utilities available in `PATH`.
+- The `aria2c` utility available in `PATH`.
 - Read access to the plugin directory and write access to the download directory and, when file logging is enabled, the log directory.
 
 ### Getting started (Debian/Ubuntu)
@@ -31,7 +31,7 @@ The following instructions assume that `autodownload.py`, `requirements.txt`, an
 
 ```bash
 apt-get update
-apt-get install -y python3 python3-requests python3-bs4 python3-lxml python3-natsort aria2 curl
+apt-get install -y python3 python3-requests python3-bs4 python3-lxml python3-natsort aria2
 mkdir -p /mnt/hdd1/shares/autodownloads
 chmod +x /scripts/autodownload.py
 cd /scripts
@@ -42,7 +42,7 @@ cd /scripts
 
 ```bash
 apt-get update
-apt-get install -y python3 python3-venv python3-pip aria2 curl
+apt-get install -y python3 python3-venv python3-pip aria2
 cd /scripts
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
@@ -57,7 +57,6 @@ Verify the dependencies for the selected option:
 ```bash
 python3 -c 'import requests, bs4, lxml, natsort'
 command -v aria2c
-command -v curl
 ```
 
 For the `venv` option, replace `python3` in the first verification command with `.venv/bin/python`.
@@ -100,7 +99,7 @@ The download directory is configured using the `AUTODOWNLOAD_DIR` environment va
 
 ## Usage
 
-The commands below assume Linux, `/scripts` as the current directory, and an executable script (`chmod +x autodownload.py`). You can use `python3 autodownload.py` instead of `./autodownload.py`. On Windows, install dependencies using `python -m pip install -r requirements.txt`, ensure `aria2c` and `curl` are available in `PATH`, set `$env:AUTODOWNLOAD_DIR = 'D:\Downloads'` in PowerShell, and use `python autodownload.py --run`. On Linux, override the directory using `AUTODOWNLOAD_DIR=/path/to/downloads ./autodownload.py --run`.
+The commands below assume Linux, `/scripts` as the current directory, and an executable script (`chmod +x autodownload.py`). You can use `python3 autodownload.py` instead of `./autodownload.py`. On Windows, install dependencies using `python -m pip install -r requirements.txt`, ensure `aria2c` are available in `PATH`, set `$env:AUTODOWNLOAD_DIR = 'D:\Downloads'` in PowerShell, and use `python autodownload.py --run`. On Linux, override the directory using `AUTODOWNLOAD_DIR=/path/to/downloads ./autodownload.py --run`.
 
 | Command | Purpose |
 | --- | --- |
@@ -211,7 +210,7 @@ Each `plugins/NAME.json` file is a separate plugin. JSON with `//` and `/* ... *
 
 | `type` | Source | How it works |
 | --- | --- | --- |
-| `0` | Direct URL | Passes the URL to the downloader; if the filename cannot be determined, resolves the HTTP redirect using `curl` first |
+| `0` | Direct URL | Passes the URL to the downloader; if the filename cannot be determined, resolves the HTTP redirect using `requests` first |
 | `1` | HTML, GitHub Releases, SourceForge | Discovers links and filters them using `rules`; uses the Releases API for GitHub |
 | `2` | JSON API or manifest | Extracts URLs using the `path` field |
 | `3` | Nested HTML directories | Traverses subdirectories using `search_regex` and filters files using `rules` |
@@ -230,9 +229,9 @@ If `type` is not specified, it defaults to `1`.
 | `out` | Override the local filename; an empty string uses the filename from the URL or final redirect |
 | `proxy` | Plugin-specific proxy: a URL string or an object with `all`, `http`, `https`, `ftp`, and `no_proxy` keys |
 | `aria2` | Object containing custom `aria2c` settings |
-| `request_connect_timeout` | Connection timeout for metadata requests, in seconds (default: `10`) |
-| `request_read_timeout` | HTML/JSON read timeout, in seconds (default: `45`) |
-| `request_retries` | Number of metadata request retries (default: `2`) |
+| `request_connect_timeout` | Connection timeout for metadata and redirect requests, in seconds (default: `10`) |
+| `request_read_timeout` | HTTP read timeout, in seconds (default: `45`) |
+| `request_retries` | Number of HTTP request retries (default: `2`) |
 | `request_retry_wait` | Base delay between retries, in seconds (default: `2`) |
 | `sourceforge_mirror` | Select a SourceForge mirror using `use_mirror` |
 | `sourceforge_platform` | Informational platform setting; does **not constrain** `latest/download` by itself |
@@ -263,6 +262,7 @@ Manual and automatic cleanup use the same normalization. Equal versions are reta
 #### Source-specific settings
 
 - `resolve_redirect`: optional boolean (default `false`). Forces redirect resolution before downloading; if the original URL has a valid filename, the resolved filename must match it. The configured `aria2.user_agent` is used for the redirect request, otherwise the default browser user agent is used. Direct, HTML, JSON, recursive, GitHub and SourceForge sources use the same download preparation pipeline. URLs without an identifiable output name and SourceForge download URLs are resolved automatically. A SourceForge latest URL is resolved only once. GitHub release digests are collected before redirect resolution. Redirects to Metalink documents are rejected; no extra redirect probe is made for ordinary file URLs unless requested. The configured `aria2.user_agent` (or `user-agent`) is also used for metadata requests and aria2 downloads; defaults remain source-dependent.
+- HTTP discovery and redirect resolution share the `request_*` timeout and retry settings. Each redirect hop applies the configured proxy and `no_proxy` exclusions (host/domain, IP, CIDR or `*`), independently of environment proxies. Redirect probes use a streamed GET with `Range: bytes=0-0` without reading the response body, including servers that ignore Range. TLS verification remains enabled. A 45-second time budget covers redirect hops and retries; it is not a strict wall-clock timeout (DNS and socket reads can exceed it). Only aria2c downloads file contents.
 - Migration: the former Inkscape-specific signed EXE handling is no longer implicit; use filename rules that accept the actual signed and unsigned names (for example, replace `-x64\\.exe$` with `-x64(?:\\.signed)?\\.exe$` in the JSON rule). For LibreOffice, add `"resolve_redirect": true` and configure `aria2.user_agent` and `aria2.no_want_digest_header` explicitly. GitHub and SourceForge protocol support remains built in.
 
 For LibreOffice, merge these fields into the existing plugin (retain its existing `aria2` options):
@@ -304,7 +304,7 @@ Traversal is restricted to the original host and directory tree. Auxiliary links
 }
 ```
 
-Because the original URL does not contain the installer filename, the script first resolves the final URL using `curl` and downloads the file using `aria2c`.
+Because the original URL does not contain the installer filename, the script first resolves the final URL using `requests` and downloads the file using `aria2c`.
 
 #### Type 1: GitHub Releases
 

@@ -8,6 +8,7 @@ from datetime import datetime
 import ctypes
 from ctypes import wintypes
 import hashlib
+import ipaddress
 import json
 import ntpath
 import os
@@ -17,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Lock
-from time import sleep
+from time import monotonic, sleep
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 import bs4
@@ -28,7 +29,7 @@ if os.name != "nt":
     import fcntl
 
 DEBUG = False
-SCRIPT_VERSION = "2026.11.28.3"
+SCRIPT_VERSION = "2026.11.28.5"
 DEFAULT_DOWNLOAD_DIRECTORY = "/mnt/hdd1/shares/autodownloads/"
 workdir = os.path.abspath(os.path.expanduser(os.environ.get("AUTODOWNLOAD_DIR") or DEFAULT_DOWNLOAD_DIRECTORY))
 STAGING_DIRECTORY = os.path.join(workdir, ".autodownload-stage")
@@ -344,7 +345,21 @@ def target_proxy_config(target):
     return parse_proxy_config(target.get("proxy"))
 
 
-def requests_proxies(proxy_config):
+def requests_proxies(proxy_config, url):
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    for entry in proxy_config.get("no_proxy", "").split(","):
+        entry = entry.strip().lower().strip("[]").rstrip(".")
+        if not entry:
+            continue
+        if entry == "*":
+            return {}
+        try:
+            if ipaddress.ip_address(host) in ipaddress.ip_network(entry, strict=False):
+                return {}
+        except ValueError:
+            domain = entry.lstrip(".")
+            if domain and (host == domain or host.endswith("." + domain)):
+                return {}
     result = {}
     if proxy_config.get("all"):
         result["http"] = proxy_config["all"]
@@ -363,26 +378,54 @@ def clean_proxy_env(env):
     return clean
 
 
-def request_text(url, target=None):
+@contextmanager
+def http_response(session, url, headers, proxy_config, timeout, deadline=None):
+    for redirect in range(session.max_redirects + 1):
+        if urlsplit(url).scheme not in ("http", "https"):
+            raise ValueError(f"Unsupported HTTP URL: {url}")
+        remaining = deadline - monotonic() if deadline is not None else None
+        if remaining is not None and remaining <= 0:
+            raise requests.Timeout(f"Redirect time budget exceeded for {url}")
+        request_timeout = timeout if remaining is None else tuple(min(value, remaining) for value in timeout)
+        prepared = session.prepare_request(requests.Request("GET", url, headers=headers))
+        proxies = requests_proxies(proxy_config, prepared.url)
+        if DEBUG:
+            eprint("request", prepared.url, "proxy protocols", sorted(proxies), "timeout", request_timeout)
+        with session.get_adapter(prepared.url).send(prepared, stream=True, timeout=request_timeout, verify=True, proxies=proxies) as response:
+            requests.cookies.extract_cookies_to_jar(session.cookies, prepared, response.raw)
+            if deadline is not None and monotonic() >= deadline:
+                raise requests.Timeout(f"Redirect time budget exceeded for {url}")
+            location = session.get_redirect_target(response)
+            if location is None:
+                response.raise_for_status()
+                yield response
+                return
+            if redirect == session.max_redirects:
+                raise requests.TooManyRedirects(f"Too many redirects for {url}")
+            url = urljoin(response.url, location)
+
+
+def request_http(url, target=None, redirect_only=False, user_agent=None):
     target = target or {}
     proxy_config = target_proxy_config(target)
-    proxies = requests_proxies(proxy_config)
-    headers = {"User-Agent": http_user_agent(target, BROWSER_USER_AGENT)}
+    headers = {"User-Agent": user_agent or http_user_agent(target, BROWSER_USER_AGENT)}
+    if redirect_only:
+        headers["Range"] = "bytes=0-0"
     connect_timeout = float(target.get("request_connect_timeout", 10))
     read_timeout = float(target.get("request_read_timeout", 45))
     retries = int(target.get("request_retries", 2))
     retry_wait = float(target.get("request_retry_wait", 2))
     if connect_timeout <= 0 or read_timeout <= 0 or retries < 0 or retry_wait < 0:
         raise ValueError("Invalid HTTP request timeout or retry configuration")
-    if DEBUG:
-        eprint("request", url, "proxy protocols", sorted(proxies), "timeout", (connect_timeout, read_timeout))
+    deadline = monotonic() + 45 if redirect_only else None
     with requests.Session() as session:
         session.trust_env = False
         for attempt in range(retries + 1):
             try:
-                response = session.get(url, headers=headers, timeout=(connect_timeout, read_timeout), proxies=proxies)
-                response.raise_for_status()
-                return response.text
+                with http_response(session, url, headers, proxy_config, (connect_timeout, read_timeout), deadline) as response:
+                    if redirect_only:
+                        return response.url, response.headers.get("Content-Type", "")
+                    return response.text
             except (requests.Timeout, requests.ConnectionError) as error:
                 if attempt >= retries:
                     raise
@@ -393,7 +436,14 @@ def request_text(url, target=None):
                 if not retryable or attempt >= retries:
                     raise
                 print(f"WARN: HTTP request retry {attempt + 1}/{retries} for {url}: {error}", file=sys.stderr)
-            sleep(retry_wait * (attempt + 1))
+            delay = retry_wait * (attempt + 1)
+            if deadline is not None and monotonic() + delay >= deadline:
+                raise requests.Timeout(f"Redirect time budget exceeded for {url}")
+            sleep(delay)
+
+
+def request_text(url, target=None):
+    return request_http(url, target)
 
 
 def find_all_links(url, target=None, tag="a", attr="href"):
@@ -503,44 +553,18 @@ def is_github_release_page(url):
     ) is not None
 
 
-def resolve_file_redirect(url, proxy_config, provider, user_agent=""):
-    command = [
-        "curl",
-        "--location",
-        "--silent",
-        "--show-error",
-        "--fail",
-        "--range", "0-0",
-        "--max-filesize", "1048576",
-        "--connect-timeout", "10",
-        "--max-time", "45",
-        "--output", os.devnull,
-        "--write-out", "%{url_effective}",
-    ]
-    if user_agent:
-        command.extend(("--user-agent", user_agent))
-    proxy = proxy_config or {}
-    proxy_url = proxy.get(urlsplit(url).scheme) or proxy.get("all")
-    if proxy_url:
-        command.extend(("--proxy", proxy_url))
-    if proxy.get("no_proxy"):
-        command.extend(("--noproxy", proxy["no_proxy"]))
-    command.extend(("--", url))
+def resolve_file_redirect(url, proxy_config, provider, user_agent="", target=None):
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=False, env=clean_proxy_env(os.environ))
-    except FileNotFoundError as error:
-        raise RuntimeError(f"curl is required for {provider} downloads") from error
-    if result.returncode != 0:
-        details = result.stderr.strip() or "no details"
-        raise RuntimeError(f"{provider} redirect failed for {url}: curl exit {result.returncode}: {details}")
-    final_url = result.stdout.strip()
+        final_url, content_type = request_http(url, dict(target or {}, proxy=proxy_config), redirect_only=True, user_agent=user_agent)
+    except requests.RequestException as error:
+        raise RuntimeError(f"{provider} redirect failed for {url}: {error}") from error
     filename = download_filename_from_url(final_url)
     parsed_final = urlsplit(final_url)
     if is_github_release_page(final_url):
         raise RuntimeError(f"{provider} redirect returned a GitHub release page, not a file: {final_url}")
     if parsed_final.scheme != "https" or not valid_download_filename(filename):
         raise RuntimeError(f"{provider} redirect returned an invalid file URL: {final_url}")
-    if filename.lower().endswith((".meta4", ".metalink")):
+    if filename.lower().endswith((".meta4", ".metalink")) or content_type.partition(";")[0].strip().lower() in ("application/metalink+xml", "application/metalink4+xml"):
         raise RuntimeError(f"{provider} redirect returned a Metalink document instead of a file: {final_url}")
     return final_url, filename
 
@@ -686,6 +710,7 @@ def download_item(url, target):
         "source": target.get("url", "") if isinstance(target, dict) else "",
         "cleanup_rules": tuple(target.get("rules") or ()) if isinstance(target, dict) else (),
         "resolve_redirect": target.get("resolve_redirect", False),
+        **{key: target[key] for key in ("request_connect_timeout", "request_read_timeout", "request_retries", "request_retry_wait") if key in target},
     }
 
 
@@ -787,7 +812,7 @@ def prepare_github_checksums(items):
         endpoint, filename = lookup
         if endpoint not in cache:
             try:
-                data = json.loads(request_text(endpoint, {"proxy": item.get("proxy"), "aria2": item.get("aria2")}))
+                data = json.loads(request_text(endpoint, item))
                 if not isinstance(data, dict):
                     raise ValueError("GitHub release API returned an unexpected response")
                 cache[endpoint] = {
@@ -1143,7 +1168,7 @@ def resolve_download(item):
         return item
     provider = "SourceForge" if sourceforge else "Download"
     user_agent = http_user_agent(item, SOURCEFORGE_USER_AGENT if sourceforge else BROWSER_USER_AGENT)
-    final_url, filename = resolve_file_redirect(url, item.get("proxy"), provider, user_agent)
+    final_url, filename = resolve_file_redirect(url, item.get("proxy"), provider, user_agent, item)
     expected_name = download_filename_from_url(url)
     if explicit and valid_download_filename(expected_name) and filename != expected_name:
         raise RuntimeError(f"Redirect filename mismatch: expected {expected_name}, got {filename}")
@@ -1975,7 +2000,7 @@ PLUGIN_HELP = """Download directory:
                     .autodownload-stage/ is created in the same directory.
                     Linux example: AUTODOWNLOAD_DIR=/mnt/hdd1/shares/autodownloads ./autodownload.py --run
                     Windows example (PowerShell): $env:AUTODOWNLOAD_DIR = 'D:\\Downloads'
-                    On Windows and Linux, aria2c and curl must be available in PATH.
+                    On Windows and Linux, aria2c must be available in PATH.
 
 Operating modes:
   ./autodownload.py                          Download updates for all plugins
@@ -2032,7 +2057,7 @@ Format of plugins/NAME.json (// and /* ... */ comments are supported):
   tail          Select the last N URLs after natural sorting of normalized filenames; 0 - all.
   path          For type=2: sequence of JSON keys and/or array indices.
   out           Override the local filename; if empty, use the filename from the URL
-                or the final HTTP redirect URL (using curl).
+                or the final HTTP redirect URL (using requests).
   proxy         Plugin-specific proxy: a URL string or an object
                 with all, http, https, ftp, and no_proxy keys.
   aria2         Object containing aria2c settings for downloaded files.
@@ -2047,8 +2072,8 @@ Additional fields for type=3:
   max_pages     Maximum number of HTML pages to read (default: 100).
 
 Advanced plugin fields:
-  request_connect_timeout  Connection timeout during link discovery, seconds (10).
-  request_read_timeout     HTML/JSON read timeout, seconds (45).
+  request_connect_timeout  Connection timeout during discovery and redirect resolution, seconds (10).
+  request_read_timeout     HTTP read timeout, seconds (45).
   request_retries          Number of HTTP request retries (2).
   request_retry_wait       Initial retry delay, seconds (2).
   sourceforge_mirror       SourceForge mirror name for the use_mirror parameter.
@@ -2089,7 +2114,10 @@ Download logic:
   If a digest is available, downloaded file integrity is verified using SHA-256.
   If the digest is missing or the API is unavailable, the previous logic applies.
   If the original direct URL does not contain a filename,
-  curl determines the final URL and filename.
+  requests determines the final URL and filename using a streamed range request.
+  Proxy exclusions are applied on each HTTP hop. Redirect resolution uses a
+  45-second time budget across hops and retries; DNS and socket reads may exceed it.
+  No response body is read during redirect resolution.
   For script URLs, file or filename query parameters can supply the filename.
   Metalink redirects are rejected. Files are downloaded only through aria2c.
   Release filename parsing is shared by sorting, download planning and cleanup.
