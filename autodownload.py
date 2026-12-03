@@ -29,7 +29,7 @@ if os.name != "nt":
     import fcntl
 
 DEBUG = False
-SCRIPT_VERSION = "2026.11.29.2"
+SCRIPT_VERSION = "2026.12.04.1"
 DEFAULT_DOWNLOAD_DIRECTORY = "/mnt/hdd1/shares/autodownloads/"
 workdir = os.path.abspath(os.path.expanduser(os.environ.get("AUTODOWNLOAD_DIR") or DEFAULT_DOWNLOAD_DIRECTORY))
 STAGING_DIRECTORY = os.path.join(workdir, ".autodownload-stage")
@@ -1234,11 +1234,17 @@ def completed_root_files(owned_path=None):
     return candidates
 
 
-def normalize_release_filename(filename):
+def normalize_release_filename(filename, matched_rules=()):
     name = os.path.basename(filename).lower()
     metadata = re.search(r"[-_.](\d{8})[-_.]([0-9a-f]{7,40})(?=\.[a-z0-9]*[a-z][a-z0-9]*(?:\.[a-z0-9]*[a-z][a-z0-9]*)*$)", name)
-    if not metadata or not re.search(r"[a-f]", metadata.group(2)):
+    if not metadata:
         return name
+    if metadata.group(2).isdigit():
+        start = metadata.start(2)
+        changed = name[:start] + "a" + name[start + 1:]
+        if not any((replacement := pattern.search(changed)) and replacement.span() == match.span()
+                   for pattern, match in matched_rules if match.start() <= start < match.end()):
+            return name
     if not re.search(r"(?<![a-z0-9])v?\d+(?:\.\d+)+(?![a-z0-9])", name[:metadata.start()]):
         return name
     try:
@@ -1250,9 +1256,9 @@ def normalize_release_filename(filename):
 
 def parse_release_filename(filename, rules=()):
     original = os.path.basename(filename).lower()
-    name = normalize_release_filename(filename)
     patterns = [rule if isinstance(rule, re.Pattern) else re.compile(str(rule), re.IGNORECASE) for rule in rules if rule]
     matched = [(pattern, match) for pattern in patterns if (match := pattern.search(original))]
+    name = normalize_release_filename(filename, matched)
     if not matched:
         return name, None, None
     explicit = [match for pattern, match in matched if "version" in pattern.groupindex]
@@ -1260,7 +1266,7 @@ def parse_release_filename(filename, rules=()):
         spans = set()
         for match in explicit:
             value = match.group("version")
-            if not value or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", value):
+            if not value or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*(?:[-_][a-z]?[0-9]+)?", value):
                 return name, None, None
             spans.add(match.span("version"))
         if len(spans) != 1:
@@ -1277,10 +1283,11 @@ def parse_release_filename(filename, rules=()):
             start, end = token.span()
             if any(start < right and end > left for left, right in protected):
                 continue
-            variable = False
-            for pattern, match in matched:
+            variable_rules = set()
+            for rule_index, (pattern, match) in enumerate(matched):
                 if not (match.start() <= start and end <= match.end()):
                     continue
+                variable = False
                 for index in range(start, end):
                     if original[index] not in "0123456789":
                         continue
@@ -1295,14 +1302,31 @@ def parse_release_filename(filename, rules=()):
                     if variable:
                         break
                 if variable:
-                    break
-            if variable:
-                candidates.append((start, end))
-        if len(candidates) != 1:
+                    variable_rules.add(rule_index)
+            if variable_rules:
+                candidates.append((start, end, variable_rules))
+        if len(candidates) == 1:
+            start, end, _ = candidates[0]
+        elif len(candidates) == 2:
+            start, primary_end, primary_rules = candidates[0]
+            revision_start, end, revision_rules = candidates[1]
+            if ("." not in stem[start:primary_end]
+                    or not primary_rules & revision_rules
+                    or not re.fullmatch(r"[-_][a-z]?", stem[primary_end:revision_start])
+                    or not re.fullmatch(r"[0-9]{1,3}", stem[revision_start:end])
+                    or (end < len(stem) and stem[end] not in "-_.")):
+                return name, None, None
+        else:
             return name, None, None
-        start, end = candidates[0]
-    family = name[:start] + "{version}" + name[end:]
-    version = tuple(int(part) for part in name[start:end].split("."))
+    release = re.fullmatch(r"([0-9]+(?:\.[0-9]+)*)(?:([-_][a-z]?)([0-9]+))?", name[start:end])
+    if release is None:
+        return name, None, None
+    primary, separator, revision = release.groups()
+    family = name[:start] + "{version}"
+    if revision is not None:
+        family += separator + "{revision}"
+    family += name[end:]
+    version = (tuple(int(part) for part in primary.split(".")), int(revision) if revision is not None else 0)
     return name, family, version
 
 
@@ -1573,7 +1597,7 @@ def create_plugin(filename="plugin"):
   "url": "https://github.com/owner/repo/releases/latest",
 
   // rules: list of regular expressions for filenames. The basename of each discovered URL is checked using re.match().
-  // Use (?P<version>[0-9]+(?:\\.[0-9]+)*) in a JSON rule to explicitly identify the numeric version.
+  // Use (?P<version>...) in a rule to explicitly identify the version, including a build revision if needed.
   "rules": [
     ".*linux.*amd64.*\\.tar\\.gz$"
   ],
@@ -1943,11 +1967,12 @@ def run_search(plugins_arg, initial_failures=None):
     return success and not failures
 
 
-def normalize_version_key(parts):
+def normalize_version_key(version):
+    parts, revision = version
     end = len(parts)
     while end > 1 and parts[end - 1] == 0:
         end -= 1
-    return parts[:end]
+    return parts[:end], revision
 
 
 def clear_old(plugins_arg):
@@ -2136,8 +2161,8 @@ Format of plugins/NAME.json (// and /* ... */ comments are supported):
   url           File, HTML page, or JSON API URL.
   rules         Array of regular expressions for filenames (case-insensitive re.match).
                 Used for types 1 and 3, version detection and cleanup.
-                Optional named group (?P<version>...) identifies the numeric version.
-                Without it, only an unambiguous numeric token allowed to vary by a matching rule is used.
+                Optional named group (?P<version>...) identifies the version, optionally with a build revision.
+                Without it, a variable numeric token or a dotted version with an adjacent short revision is used.
                 Without matching rules, the file is treated as unversioned.
   resolve_redirect  Resolve the file URL explicitly, checking its filename (default: false).
   tail          Select the last N URLs after natural sorting of normalized filenames; 0 - all.
