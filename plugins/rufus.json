@@ -2,7 +2,7 @@
   "type": 1,
   "url": "https://github.com/pbatard/rufus/releases/latest",
   "rules": [
-    "^rufus-[\\d.]+p?\\.exe$"
+    "^rufus-[\\d.]+p\\.exe$"
   ],
-  "tail": 0
+  "tail": 1
 }

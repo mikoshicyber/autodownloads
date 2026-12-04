@@ -1,7 +1,7 @@
 {
   "url": "https://github.com/TypesettingTools/Aegisub/releases/latest",
   "rules": [
-    "Aegisub-v?[\\d.]+-x64.exe"
+    "Aegisub-v?[\\d.]+-x64.exe$"
   ],
   "type": 1,
   "tail": 1
